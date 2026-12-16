@@ -311,3 +311,87 @@ test("自愈：context 通道被清掉后也会补回来", async () => {
   assert.equal(systemPrompt.contexts.forceRemove(PROMPT_CONTEXT), true);
   assert.equal(systemPrompt.contexts.has(PROMPT_CONTEXT), true, "forceRemove 触发 change → 自愈补回");
 });
+
+/* ── DSH 0.3.0：sections 注册表变成 Map<name, 注册数组>，section() 接受同名多注册 ── */
+
+function makeEntries030(kind) {
+  const data = new Map();
+  return {
+    insert(name, value) {
+      if (data.has(name)) throw new Error(`${kind} "${name}" is already registered`);
+      data.set(name, value);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        data.delete(name);
+      };
+    },
+    get: (name) => data.get(name),
+    has: (name) => data.has(name),
+    isEmpty: () => data.size === 0,
+  };
+}
+
+function makeSystemPrompt030() {
+  const regs = new Map();
+  const contexts = makeEntries030("prompt context");
+  const notify = () => { emit?.("system-prompt/change"); };
+  let emit;
+
+  const sections = {
+    has: (name) => (regs.get(name)?.length ?? 0) > 0,
+    get: (name) => regs.get(name),
+    forceRemove(name) {
+      const had = regs.has(name);
+      regs.delete(name);
+      if (had) notify();
+      return had;
+    },
+  };
+
+  const service = {
+    sections,
+    contexts,
+    layers: { global: { sections, contexts } },
+    section(section) {
+      const list = regs.get(section.name) ?? [];
+      regs.set(section.name, list);
+      const registration = { definition: section };
+      list.push(registration);
+      notify();
+      return () => {
+        const index = list.indexOf(registration);
+        if (index >= 0) list.splice(index, 1);
+        if (list.length === 0) regs.delete(section.name);
+        notify();
+      };
+    },
+    context(context) {
+      const undo = contexts.insert(context.name, context);
+      notify();
+      return () => { undo(); notify(); };
+    },
+    bindEmit(fn) { emit = fn; },
+  };
+  return service;
+}
+
+test("DSH 0.3.0 注册表形态：同名多注册 + Map sections 下注入与自愈都正常", async () => {
+  const systemPrompt = makeSystemPrompt030();
+  const ctx = makeCtx(makeServices({ systemPrompt }));
+  systemPrompt.bindEmit((event, ...args) => ctx.emit(event, ...args));
+
+  await withConsole(async ({ warns, infos }) => {
+    apply(ctx, { ...BASE_CONFIG });
+    assert.equal(systemPrompt.sections.has(PROMPT), true, "Map 注册表中应能探测到 section");
+    assert.equal(systemPrompt.contexts.has(APPROVAL), true);
+    assert.equal(systemPrompt.sections.get(PROMPT).length, 1, "只注册一次（不再靠抛 already registered 判定）");
+
+    // 外部清掉 section（模拟上一条实例 dispose / 整层重建）
+    assert.equal(systemPrompt.sections.forceRemove(PROMPT), true);
+    assert.equal(systemPrompt.sections.has(PROMPT), true, "自愈应补回（Map.has 探测仍有效）");
+    assert.ok(infos.some((line) => line.includes("re-installed")));
+    assert.deepEqual(warns, []);
+  });
+});

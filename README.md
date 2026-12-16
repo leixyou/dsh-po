@@ -476,7 +476,7 @@ SLOW pre-step: total=350ms host=338ms plugin=12ms messages=14
 - 消息里的 URL / 域名保持原样（只改变句式与语言，不替换目标）；
 - 没有 Azure key 时 `translate` 直接返回 `null`，静默回退手写模板。
 
-## 已验证（DeepSeek Harness 0.2.1-rc.3 / rc.4 / rc.5 / 0.2.2-rc.3 / 0.2.2-rc.5）
+## 已验证（DeepSeek Harness 0.2.1-rc.3 / rc.4 / rc.5 / 0.2.2-rc.3 / 0.2.2-rc.5 / 0.3.0-rc.2）
 
 在官方 `DeepSeek Harness.app` 的 CLI 与桌面版上实际验证通过：
 
@@ -606,8 +606,29 @@ npm test                      # 含真实宿主自省用例
 
 改完**完全退出并重启** dsh 宿主（web / desktop）才生效。
 
+### 0.3.0 的接口变化与本插件的适配（v1.4.3）
+
+从 0.2.2-rc.5 到 0.3.0-rc.2 的升级指南里，与本插件相关的接口变化逐条核对过：
+
+| 变化 | 本插件的状态 |
+|---|---|
+| `systemPrompt.section()` 接受**同名多注册**（0.2.2-rc.5 起；最近注册者生效） | 兼容。`addEntry()` 不再依赖 “already registered” 抛错；自愈探测读 `layers.global.sections`（0.3.0 是 `Map<name, 注册数组>`，`.has()` 仍有效）。新增了 0.3.0 注册表形态的测试 |
+| `tools.register(tool, { when })` → `register(tool)`，根注册表改由 `setRoot()` 装配（0.2.3-alpha.2） | 本就只传单参数 `register(tool)`；`ToolDefinition.output` 必填也已提供。实测 `dsh_po_translate_setup` 仍在 `listTools` 里可见 |
+| `agent/pre-step` payload 增加 `agent`/`modelSelection`，decision 增加 `startsRequestSeries?`（0.2.3-alpha.3+） | 兼容。handler 只改 `messages` 并 `...result` 透传其余字段 |
+| `ToolExecutionInput.parent` 变为 `{ token, host }`（0.2.3-alpha.3） | 未使用 `exec.parent`，只读 `exec.agent` / `exec.signal` |
+| `profileContext` 新增 `overlayPaths` / `startedBundles` 等（0.2.2-rc.3） | `.dir` 仍在；setup 工具与 profile-insert 逻辑不受影响 |
+| `ctx.emit()` 错误聚合为 `AggregateError`、已注销监听器不再参与在当前 dispatch（0.2.3-alpha.3） | 未直接调用 `ctx.emit()`；监听器注册/释放模式不受影响 |
+| file-upload resolver 实现已换（`agentResolution.resolver`） | 补丁自动让位（见下文） |
+
+另外 `package.json` 新增了标准的 `engines.dsh` 声明：`>=0.2.1-rc.3 <0.4.0-0`（0.2.1-alpha.3 起宿主会优先读它），
+以后宿主升级不再出现 “能跑却被声明挡住” 或 “声明没挡住” 的情况。
+
 ### 已实测
 
+- `0.3.0-rc.2`（app.asar 同路径，**299 条 entry**）：8 个逻辑目标全部 `OK`；
+  `systemPrompt.section/context`、`agent/pre-step`、`approval/request`、`tools.register` 契约不变；
+  probe 冷启动实测 `prompt section installed` + `prompt context installed` + `presence check: true`，
+  `dsh_po_translate_setup` 注册成功，`file-upload` 补丁按设计自动让位。
 - `0.2.2-rc.5`（app.asar 同路径，259 条 entry）：8 个逻辑目标全部 `OK`；
   `systemPrompt.section()/context()`、`agent/pre-step`（`{kind:"enter", messages}`）、
   `layers.global` 契约与 rc.3 一致，正文/审批/改写全部正常注入（`presence check: true`）。
