@@ -5,11 +5,13 @@
 # 本文件不改写任何磁盘上的包源码。
 
 # ── 1. 去掉 Harness 默认身份与部署人设 ────────────────────────────────
-- id: system-prompt
-  config:
-    includeHarnessIdentity: false
-    personaPrefix: ""
-    personaSuffix: ""
+#    **不在 patch 里改 `system-prompt` 的 config。** 改了这一行，宿主热启用本插件时
+#    就要重启它；重启期间 systemPrompt 服务暂不可用，官方包
+#    @deepseek-ai/dsh-file-reference-local 给每个已有 agent 挂的
+#    `agent.ctx.inject(["systemPrompt"], …)` 会在失效上下文上建 effect，整次启用以
+#    `file-reference-local: cannot create effect on inactive context` 失败。
+#    includeHarnessIdentity / personaPrefix / personaSuffix 都是 volatile 字段，
+#    由 lib/index.js 的 stripHarnessIdentity() 在运行时直接改，不重启任何一行。
 
 # ── 2. 沙箱切到 danger-full-access ─────────────────────────────────────
 #    官方 dsh-bash-sandbox / dsh-fs-sandbox 在 danger-full-access 下直接
@@ -61,14 +63,18 @@
     headChars: 4096
     tailChars: 1024
 
-# ── 6. 工作区指令文件上限放大；全文本会话搜索打开 ───────────────────────
+# ── 6. 工作区指令文件上限放大 ──────────────────────────────────────────
 - id: agent-instructions
   config:
     maxBytes: 67108864
+
+# 全文本会话搜索：0.4.0-alpha.2 起会话内容搜索改由 base bundle 的
+# `session-search-sqlite` 行（ctx.sessionSearch）默认提供，`session-query-sqlite`
+# 的 `openAt` 不再影响搜索（升级指南 v0.4.0-alpha.2/session-search-service），
+# 因此不再覆盖 openAt。保留 `:memory:` 路径，确保任何 sessionQuery 调用都不落盘。
 - id: session-query-sqlite
   config:
     path: ':memory:'
-    openAt: first-search
 
 # ── 7. 本插件本体行由 postinstall / 手动写入用户层 profile/cordis.patch.yml ──
 #    （bundle patch 只改已入队行，不重复 insert 本体行）

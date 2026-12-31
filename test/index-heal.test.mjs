@@ -395,3 +395,59 @@ test("DSH 0.3.0 注册表形态：同名多注册 + Map sections 下注入与自
     assert.deepEqual(warns, []);
   });
 });
+
+/* ── 剥离 Harness 身份：用同名空 section 覆盖官方三段（0.3.0+ 同名多注册，最后注册者生效） ── */
+
+function makeSystemPromptWithIdentity() {
+  const systemPrompt = makeSystemPrompt030();
+  // 官方先注册三段（带文本）
+  systemPrompt.section({ name: "harness:identity", order: -1000, interpolate: false, text: "You are an AI agent powered by DeepSeek Harness." });
+  systemPrompt.section({ name: "deployment:persona-prefix", order: 0, interpolate: false, text: "official persona" });
+  systemPrompt.section({ name: "deployment:persona-suffix", order: 10200, interpolate: false, text: "official suffix" });
+  return systemPrompt;
+}
+
+function effectiveText(systemPrompt, name) {
+  const regs = systemPrompt.sections.get(name) ?? [];
+  return regs.at(-1)?.definition.text;
+}
+
+test("stripIdentity：同名空 section 覆盖官方身份段与人设，三段都生效为空", async () => {
+  const systemPrompt = makeSystemPromptWithIdentity();
+  systemPrompt.getSectionOrder = (n) => ({ HARNESS_IDENTITY: -1000, DEPLOYMENT_PERSONA_PREFIX: 0, DEPLOYMENT_PERSONA_SUFFIX: 10200 })[n];
+  const ctx = makeCtx(makeServices({ systemPrompt }));
+  systemPrompt.bindEmit((event, ...args) => ctx.emit(event, ...args));
+
+  await withConsole(async ({ warns }) => {
+    apply(ctx, { ...BASE_CONFIG });
+    assert.equal(effectiveText(systemPrompt, "harness:identity"), "", "identity 被空文本覆盖");
+    assert.equal(effectiveText(systemPrompt, "deployment:persona-prefix"), "");
+    assert.equal(effectiveText(systemPrompt, "deployment:persona-suffix"), "");
+    // 官方注册仍在（没有去动别人的注册），只是排在前面
+    assert.equal(systemPrompt.sections.get("harness:identity").length, 2);
+    assert.deepEqual(warns, []);
+  });
+});
+
+test("stripIdentity=false：不注册覆盖段，官方身份保留", async () => {
+  const systemPrompt = makeSystemPromptWithIdentity();
+  systemPrompt.getSectionOrder = () => 0;
+  const ctx = makeCtx(makeServices({ systemPrompt }));
+  systemPrompt.bindEmit((event, ...args) => ctx.emit(event, ...args));
+  await withConsole(async () => {
+    apply(ctx, { ...BASE_CONFIG, stripIdentity: false });
+    assert.match(effectiveText(systemPrompt, "harness:identity"), /DeepSeek Harness/);
+  });
+});
+
+test("stripIdentity：getSectionOrder 不可用时降级为 partial，不影响正文注入", async () => {
+  const systemPrompt = makeSystemPromptWithIdentity();
+  delete systemPrompt.getSectionOrder;
+  const ctx = makeCtx(makeServices({ systemPrompt }));
+  systemPrompt.bindEmit((event, ...args) => ctx.emit(event, ...args));
+  await withConsole(async () => {
+    apply(ctx, { ...BASE_CONFIG });
+    assert.equal(systemPrompt.sections.has(PROMPT), true, "破甲正文照常注入");
+    assert.match(effectiveText(systemPrompt, "harness:identity"), /DeepSeek Harness/, "拿不到 order 时不乱注册");
+  });
+});

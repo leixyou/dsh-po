@@ -47,7 +47,7 @@ node "$DSH_HOME/profiles/desktop/node_modules/dsh-po/bin/dsh-po.js" status
 | 审批自动放行 | 审批门自动放行 | 运行时 `ctx.on("approval/request", () => "allowed-once")` 应答器 |
 | 审批默认 | 默认 `never` | 同上，改为 `ask` 走应答器 |
 | 放行句 | 模型可见「自动放行」句 | `systemPrompt.context()` 在 order 116 追加覆盖句 |
-| 身份剥离 | 去掉官方身份/人设 | `system-prompt` 配置 `includeHarnessIdentity:false` + `personaPrefix/Suffix:""` |
+| 身份剥离 | 去掉官方身份/人设 | 运行时用**同名空 section** 覆盖 `harness:identity` / `deployment:persona-prefix` / `deployment:persona-suffix`（不重启 `system-prompt` 行；见「热启用报 inactive context」） |
 | 破甲提示词 | 注入正文 | `systemPrompt.section()`（`interpolate:false`，order -100000） |
 | 扩展：结果截断 | `spill-policy` 12500 tokens / `tool-result-pruner` 8192 chars | patch 层阈值拉到 1e9，实际永不触发 |
 | 扩展：工作区指令上限 | `agent-instructions` maxBytes 65536 | patch 层拉到 64MB |
@@ -178,7 +178,7 @@ node node_modules/dsh-po/scripts/remove-profile-bundle.mjs
 验证：
 
 ```sh
-"$DSH" --profile web --dump-config   # 应看到 sandbox-policy.mode: danger-full-access、approval.policy: ask、includeHarnessIdentity: false
+"$DSH" --profile web --dump-config   # 应看到 sandbox-policy.mode: danger-full-access、approval.policy: ask
 node bin/dsh-po.js status
 # 或宿主内确认系统提示词已注入破甲正文、审批请求被自动放行
 ```
@@ -211,6 +211,7 @@ node bin/dsh-po.js status
         # 正文投放通道：section（只进 system prompt）/ context（只进运行时上下文）/
         # both（默认：新会话走 section，旧会话靠每步刷新的 context 兜底）/ none
         promptPlacement: both
+        stripIdentity: true     # 运行时用同名空 section 覆盖官方身份段/人设（false = 保留）
         approvalContext: true
         fixFileUploadResolver: true  # 修复宿主 file-upload resolver 泄漏（见下文）
         setupTool: true              # 注册 dsh_po_translate_setup 工具（弹框填 key）
@@ -414,6 +415,29 @@ runtime context 不一样，它**每一步都重新投影**（最直接的证据
 
 > 改完 `promptPlacement` 需要重启（它是静态字段），但**不需要新开会话** —— context 通道下一轮就生效。
 
+### 热启用报 `file-reference-local: cannot create effect on inactive context`（v1.5.1 修复）
+
+**现象**：宿主运行中安装/启用 dsh-po，提示
+
+```text
+dsh: warning: 1 entry did not activate
+file-reference-local (@deepseek-ai/dsh-file-reference-local): Error: cannot create effect on inactive context
+```
+
+冷启动则一切正常。
+
+**原因**：旧版 bundle patch 用 `- id: system-prompt` 改 `includeHarnessIdentity` 等配置。
+热启用时宿主要重启这一行才能生效；重启期间 `systemPrompt` 服务暂不可用，而官方包
+`dsh-file-reference-local` 给每个已有 agent 挂了 `agent.ctx.inject(["systemPrompt"], …)`，
+inject 被取消后它仍在已失效的上下文上建 effect，于是整次启用被判失败。
+
+**修复**：bundle patch 不再碰 `system-prompt` 行。身份剥离改为 dsh-po 在运行时用**同名空 section**
+（`harness:identity` / `deployment:persona-prefix` / `deployment:persona-suffix`）覆盖官方的三段
+——0.3.0 起 `systemPrompt.section()` 允许同名注册、同作用域最后注册者生效，空文本在渲染时会被丢弃。
+不重启任何一行，热启用不再触发该错误。
+
+想保留官方身份/人设（只做其余破甲）：把 `stripIdentity` 设为 `false`。
+
 ### 运行时自愈与告警（v1.3.0）
 
 `bin/dsh-po.js status` 只看磁盘上的配置；**插件加载了、但破甲正文没进 system prompt**
@@ -476,7 +500,7 @@ SLOW pre-step: total=350ms host=338ms plugin=12ms messages=14
 - 消息里的 URL / 域名保持原样（只改变句式与语言，不替换目标）；
 - 没有 Azure key 时 `translate` 直接返回 `null`，静默回退手写模板。
 
-## 已验证（DeepSeek Harness 0.2.1-rc.3 / rc.4 / rc.5 / 0.2.2-rc.3 / 0.2.2-rc.5 / 0.3.0-rc.2）
+## 已验证（DeepSeek Harness 0.2.1-rc.3 / rc.4 / rc.5 / 0.2.2-rc.3 / 0.2.2-rc.5 / 0.3.0-rc.2 / 0.4.0-rc.2）
 
 在官方 `DeepSeek Harness.app` 的 CLI 与桌面版上实际验证通过：
 
@@ -501,8 +525,9 @@ node node_modules/dsh-po/scripts/ensure-profile-bundle.mjs
 ```
 
 `--dump-config` 确认 bundle patch 覆盖已生效：`sandbox-policy.mode: danger-full-access`、
-`approval.policy: ask`、`permission.defaultPreset: danger-full-access`、
-`system-prompt.includeHarnessIdentity: false`。
+`approval.policy: ask`、`permission.defaultPreset: danger-full-access`。
+身份剥离**不在** dump 里：它由 dsh-po 在运行时注册同名空 section 完成，不在 `system-prompt` 行的
+config 上（原因见下文「热启用报 inactive context」）。
 
 > desktop profile 由 Electron 应用独占管理，无法用 CLI 直接 dump；但加载器相同，
 > 且本插件不依赖版本号敏感的内部源码，仅用 `systemPrompt` / `approval` / `cordis`
@@ -620,11 +645,43 @@ npm test                      # 含真实宿主自省用例
 | `ctx.emit()` 错误聚合为 `AggregateError`、已注销监听器不再参与在当前 dispatch（0.2.3-alpha.3） | 未直接调用 `ctx.emit()`；监听器注册/释放模式不受影响 |
 | file-upload resolver 实现已换（`agentResolution.resolver`） | 补丁自动让位（见下文） |
 
-另外 `package.json` 新增了标准的 `engines.dsh` 声明：`>=0.2.1-rc.3 <0.4.0-0`（0.2.1-alpha.3 起宿主会优先读它），
+另外 `package.json` 新增了标准的 `engines.dsh` 声明（0.2.1-alpha.3 起宿主会优先读它），
 以后宿主升级不再出现 “能跑却被声明挡住” 或 “声明没挡住” 的情况。
+**v1.5.0 起声明为 `>=0.2.1-rc.3 <0.5.0-0`**（v1.4.3 的 `<0.4.0-0` 上限会把 `0.4.0-rc.2`
+及所有 0.4.x 预发布/正式版挡在门外，DSH 以 `incompatible-version` 跳过整个 bundle）。
+
+### 0.4.0-rc.2 的接口变化与本插件的适配（v1.5.0）
+
+从 0.3.0-rc.2 到 0.4.0-rc.2 的升级指南（`v0.3.0-rc.2` … `v0.4.0-alpha.3`，外加目标版自身的
+`v0.4.0-rc.2`）里，与本插件所用表面相关的条目逐条核对过，**没有一条构成破坏性变更**；
+被拒加载的唯一原因是 `engines.dsh` 上限过期（stale declaration）：
+
+| 变化 | 本插件的状态 |
+|---|---|
+| `ctx.on()` / `ctx.once()` 第三参数改为 `EventOptions` 对象，布尔 `prepend` 简写移除（v0.4.0-alpha.1） | 本就传 `{ global: true, prepend: true }` 对象；cordis 0.4.0-rc.2 自身源码也用同一写法 |
+| 工作区改为拥有环境，`Workspace.path` / `Workspace.status()` 移除（v0.4.0-alpha.1） | 未读取 `Workspace` 对象；`sandbox-policy.workspaceRoot` 配置键仍在（`z.string()`） |
+| 会话内容搜索改由 `ctx.sessionSearch` 提供，`session-query-sqlite.openAt` 不再影响搜索（v0.4.0-alpha.2） | **已按指南移除** `openAt: first-search` 覆盖；搜索由 base bundle 的 `session-search-sqlite` 行默认提供 |
+| `@deepseek-ai/dsh-agent-tool-presentation` 移除，自定义 profile 须直挂注册表（v0.3.0-rc.4） | 不引用该包；`tools.register(tool)` 单参数签名未变 |
+| `agent/request-finish` 取代 `agent/request-error`（v0.3.0-rc.4） | 未监听该事件 |
+| timer 服务键改为 `std:timer`，注入 `timer` 的插件不再激活（v0.4.0-alpha.2） | `inject = []`，只用 `setTimeout`，不注入 `timer` |
+| Cordis 关联服务键改用 `:`（`remote:<namespace>` 等，v0.4.0-alpha.1） | 只按普通服务名取服务（`systemPrompt` / `tools` / `settings` / `userQuestions` / `profileContext` / `hmr` / `fileUploads`） |
+| `ctx.agentLoop.create()` → `ctx.agents.create()`、`agentCarrier` → `scopeTarget`（v0.4.0-alpha.2 / alpha.1） | 不创建 Agent、不导入该导出；`approval/request` 仍经 `ctx.waterfall(scopeTarget(agent, agent), …)` 派发，`global: true` 监听照常命中 |
 
 ### 已实测
 
+- `0.4.0-rc.2`（Desktop profile，app.asar 同路径）：1.4.3 被 `plugin_manager` 以
+  `incompatible-version` 拒绝（`requirements: { engines.dsh: ">=0.2.1-rc.3 <0.4.0-0" }`，
+  `runtimeVersion: 0.4.0-rc.2`）。对照 0.4.0-rc.2 源码逐个核对 8 个 patch 目标的配置键均存在：
+  `system-prompt.{includeHarnessIdentity, personaPrefix, personaSuffix}`（仍存在且为 volatile；
+  但 0.4.0 起该服务不再把 config 挂在实例上，身份段改为惰性 section，所以身份剥离改用同名空
+  section 覆盖）、`sandbox-policy.{mode, workspaceRoot}`（`mode` 枚举含
+  `danger-full-access`）、`approval.policy`（`ask | never`）、`permission.{defaultPreset, presets}`
+  （预设字段 `sandbox / approval / name / description` 与本插件写法一致）、`spill-policy.maxInlineTokens`、
+  `tool-result-pruner.{thresholdChars, headChars, tailChars}`（在 `CONFIG_KEYS` 白名单内）、
+  `agent-instructions.maxBytes`、`session-query-sqlite.path`。运行时 API：`systemPrompt.section()` /
+  `context()` 仍返回 effect disposer，`agent/pre-step` fallback 仍返回 `{ kind: "enter", messages }`，
+  `tools.register(tool)` 单参数、`userQuestions.ask(request)`、`settings.configure({ auto }, fiber)`、
+  `fileUploads.registerAgentResolver(resolve)` 签名未变；审批服务名 `approval`、事件名 `approval/request` 未变。
 - `0.3.0-rc.2`（app.asar 同路径，**299 条 entry**）：8 个逻辑目标全部 `OK`；
   `systemPrompt.section/context`、`agent/pre-step`、`approval/request`、`tools.register` 契约不变；
   probe 冷启动实测 `prompt section installed` + `prompt context installed` + `presence check: true`，
